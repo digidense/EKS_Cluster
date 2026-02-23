@@ -21,6 +21,25 @@ variable "subnet_ids" {
   default     = []
 }
 
+# Control plane / node subnet overrides
+variable "control_plane_public" {
+  description = "Deploy EKS control plane on public subnets when true"
+  type        = bool
+  default     = true
+}
+
+variable "control_plane_subnet_ids" {
+  description = "Optional override list of subnet IDs for the control plane (public when possible)"
+  type        = list(string)
+  default     = []
+}
+
+variable "node_subnet_ids" {
+  description = "Optional override list of subnet IDs for worker nodes (private when possible)"
+  type        = list(string)
+  default     = []
+}
+
 # Optional manual security group override (defaults to [])
 variable "security_group_ids" {
   description = "Security groups for EKS"

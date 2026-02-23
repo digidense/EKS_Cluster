@@ -1,105 +1,21 @@
 ########################################################
-# DATA SOURCES FOR DEFAULT VPC
-########################################################
-
-# Get default VPC
-data "aws_vpc" "default" {
-  default = true
-}
-
-# Get subnets in the default VPC
-data "aws_subnets" "default" {
-  filter {
-    name   = "vpc-id"
-    values = [data.aws_vpc.default.id]
-  }
-}
-
-# Get details of each subnet (to check AZ)
-data "aws_subnet" "all" {
-  for_each = toset(data.aws_subnets.default.ids)
-  id       = each.value
-}
-
-# Get default security group
-data "aws_security_group" "default" {
-  filter {
-    name   = "group-name"
-    values = ["default"]
-  }
-  vpc_id = data.aws_vpc.default.id
-}
-
-########################################################
 # LOCALS
 ########################################################
 locals {
-  # Supported AZs for EKS in us-east-1
-  supported_azs = ["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d", "us-east-1f"]
+  # 1. Map your custom subnets
+  public_subnet_ids  = [aws_subnet.Pub_sub1.id, aws_subnet.pub_sub2.id]
+  private_subnet_ids = [aws_subnet.priv_sub1.id, aws_subnet.priv_sub2.id]
 
-  # Filter out subnets in unsupported zones (like us-east-1e)
-  filtered_subnets = [
-  for subnet_id, subnet in data.aws_subnet.all : subnet_id
-  if contains(local.supported_azs, subnet.availability_zone)
-  ]
+  # 2. ADD THIS LINE: This fixes the "undeclared local value" error in min.tf
+  # It creates a single list of all subnets for your minimal instance to use.
+  subnet_ids = concat(local.public_subnet_ids, local.private_subnet_ids)
 
-  # Choose subnet list
-  subnet_ids         = length(var.subnet_ids) > 0 ? var.subnet_ids : local.filtered_subnets
-  security_group_ids = length(var.security_group_ids) > 0 ? var.security_group_ids : [data.aws_security_group.default.id]
-}
-########################################################
-# IAM ROLES
-########################################################
+  # 3. EKS Specific Logic
+  control_plane_subnet_ids = var.control_plane_public ? local.public_subnet_ids : local.private_subnet_ids
+  node_subnet_ids          = local.private_subnet_ids
 
-# EKS Cluster Role
-resource "aws_iam_role" "eks_cluster_role" {
-  name_prefix = "eks-cluster-role-"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "eks.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-
-  tags = var.tags
-}
-
-resource "aws_iam_role_policy_attachment" "eks_cluster_policies" {
-  for_each = toset([
-    "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy",
-    "arn:aws:iam::aws:policy/AmazonEKSServicePolicy"
-  ])
-  role       = aws_iam_role.eks_cluster_role.name
-  policy_arn = each.value
-}
-
-# Node Group Role
-resource "aws_iam_role" "eks_node_role" {
-  name_prefix = "eks-node-role-"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "ec2.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-
-  tags = var.tags
-}
-
-resource "aws_iam_role_policy_attachment" "eks_node_policies" {
-  for_each = toset([
-    "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy",
-    "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly",
-    "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
-  ])
-  role       = aws_iam_role.eks_node_role.name
-  policy_arn = each.value
+  # 4. Security Groups
+  security_group_ids = length(var.security_group_ids) > 0 ? var.security_group_ids : [aws_vpc.my_eks_vpc.default_security_group_id]
 }
 
 ########################################################
@@ -110,21 +26,50 @@ resource "aws_eks_cluster" "main" {
   role_arn = aws_iam_role.eks_cluster_role.arn
 
   vpc_config {
-    subnet_ids         = local.subnet_ids
+    subnet_ids         = local.control_plane_subnet_ids
     security_group_ids = local.security_group_ids
+
+    # CRITICAL: Enable private access so nodes in private subnets 
+    # can reach the API server without going over the internet.
+    endpoint_private_access = true
+    endpoint_public_access  = var.control_plane_public
+    public_access_cidrs     = var.control_plane_public ? ["0.0.0.0/0"] : []
   }
 
-  tags = merge(var.tags, { Name = var.cluster_name })
+  depends_on = [aws_iam_role_policy_attachment.eks_cluster_policies]
+  tags       = merge(var.tags, { Name = var.cluster_name })
 }
 
 ########################################################
 # EKS NODE GROUP
 ########################################################
+resource "aws_launch_template" "node" {
+  name_prefix   = "eks-node-lt-"
+  instance_type = var.ec2_instance_type
+
+  network_interfaces {
+    device_index                = 0
+    associate_public_ip_address = false # Strict private IPs for nodes
+    delete_on_termination       = true
+    security_groups             = local.security_group_ids
+  }
+
+  tag_specifications {
+    resource_type = "instance"
+    tags          = merge(var.tags, { Name = var.node_group_name })
+  }
+}
+
 resource "aws_eks_node_group" "default" {
   cluster_name    = aws_eks_cluster.main.name
   node_group_name = var.node_group_name
   node_role_arn   = aws_iam_role.eks_node_role.arn
-  subnet_ids      = local.subnet_ids
+  subnet_ids      = local.node_subnet_ids # Deploying to Private Subnets
+
+  launch_template {
+    id      = aws_launch_template.node.id
+    version = aws_launch_template.node.latest_version
+  }
 
   scaling_config {
     desired_size = var.desired_size
@@ -132,22 +77,11 @@ resource "aws_eks_node_group" "default" {
     min_size     = var.min_size
   }
 
+  # Ensure NAT Gateway is ready so nodes can download bootstrap scripts
+  depends_on = [
+    aws_iam_role_policy_attachment.eks_node_policies,
+    aws_nat_gateway.nat_gw
+  ]
+
   tags = merge(var.tags, { Name = var.node_group_name })
-}
-
-########################################################
-# EKS ADDONS (CoreDNS, kube-proxy, VPC CNI)
-########################################################
-# Fetch latest addon versions dynamically
-data "aws_eks_addon_version" "latest" {
-  for_each = toset(["vpc-cni", "kube-proxy", "coredns"])
-  addon_name   = each.key
-  kubernetes_version = aws_eks_cluster.main.version
-}
-
-resource "aws_eks_addon" "addons" {
-  for_each      = data.aws_eks_addon_version.latest
-  cluster_name  = aws_eks_cluster.main.name
-  addon_name    = each.key
-  addon_version = each.value.version
 }
